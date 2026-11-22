@@ -2,3 +2,6 @@
 target/
 # Área de trabalho dos planos (superpowers): rascunho, não versionado
 .superpowers/
+
+# Passagem de bastão entre agentes de IA (ver AGENTS.md)
+HANDOFF.md
