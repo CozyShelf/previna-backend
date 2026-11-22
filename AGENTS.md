@@ -50,6 +50,8 @@ docker compose exec -e PREVINA_TEST_DB_URL=jdbc:postgresql://db:5432/previna_tes
 - Cobertura subiu: suba os pisos `cobertura.linhas` e `cobertura.branches` do `pom.xml`.
 - Branches de trabalho partem da `development` e voltam por PR, no padrão Conventional Commits (`feat:`, `fix:`,
   `test:`, `docs:`).
+- A `development` só sobe para a `main` quando um módulo inteiro termina (ex.: o módulo de cupons). O deploy é feito
+  depois, a partir da `main`. Não abra PR para a `main` no meio de um módulo.
 
 ## Definição de pronto
 
