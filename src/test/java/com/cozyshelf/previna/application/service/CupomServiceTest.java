@@ -1,30 +1,39 @@
 package com.cozyshelf.previna.application.service;
 
 import com.cozyshelf.previna.application.dto.request.CupomRequest;
+import com.cozyshelf.previna.application.exception.CodigoErro;
 import com.cozyshelf.previna.application.exception.ConflitoException;
 import com.cozyshelf.previna.application.exception.DadosInvalidosException;
 import com.cozyshelf.previna.application.exception.NaoEncontradoException;
 import com.cozyshelf.previna.domain.Campos;
+import com.cozyshelf.previna.domain.model.AcaoAuditoria;
 import com.cozyshelf.previna.domain.model.Categoria;
 import com.cozyshelf.previna.domain.model.Cupom;
 import com.cozyshelf.previna.domain.model.CupomResgatado;
 import com.cozyshelf.previna.domain.model.EmpresaParceira;
 import com.cozyshelf.previna.domain.model.Gestante;
+import com.cozyshelf.previna.domain.model.LogAuditoria;
 import com.cozyshelf.previna.domain.model.Medico;
 import com.cozyshelf.previna.domain.model.Produto;
 import com.cozyshelf.previna.domain.model.StatusCupomResgatado;
+import com.cozyshelf.previna.domain.model.TipoResgate;
+import com.cozyshelf.previna.domain.model.TransacaoPontos;
 import com.cozyshelf.previna.domain.repository.CupomRepository;
 import com.cozyshelf.previna.domain.repository.CupomResgatadoRepository;
 import com.cozyshelf.previna.domain.repository.EmpresaParceiraRepository;
+import com.cozyshelf.previna.domain.repository.LogAuditoriaRepository;
 import com.cozyshelf.previna.domain.repository.ProdutoRepository;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
-import org.springframework.data.domain.Sort;
+import org.mockito.invocation.InvocationOnMock;
+import org.springframework.dao.DataIntegrityViolationException;
 
 import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -40,13 +49,21 @@ class CupomServiceTest {
     private final CupomResgatadoRepository resgatadoRepository = mock(CupomResgatadoRepository.class);
     private final EmpresaParceiraRepository empresaRepository = mock(EmpresaParceiraRepository.class);
     private final PontuacaoService pontuacaoService = mock(PontuacaoService.class);
+    private final LogAuditoriaRepository logRepository = mock(LogAuditoriaRepository.class);
     private final CupomService service = new CupomService(cupomRepository, produtoRepository, resgatadoRepository,
-            empresaRepository, pontuacaoService);
+            empresaRepository, pontuacaoService, new GeradorCodigoResgate(resgatadoRepository),
+            new Auditoria(logRepository));
 
     private final Produto fralda = new Produto(1L, "Fralda RN", null, Categoria.FRALDAS, new BigDecimal("39.90"));
 
     private final EmpresaParceira farmacia = Campos.definir(
             new EmpresaParceira("Farmácia Vida", "12345678000190", null, null, null, "vida", "hash"), "id", 1L);
+
+    // O resgate copia o nome da empresa para o cupom resgatado
+    @BeforeEach
+    void empresaDoCupom() {
+        when(empresaRepository.findById(1L)).thenReturn(Optional.of(farmacia));
+    }
 
     private Gestante gestanteComSaldo(int saldo) {
         var medico = new Medico("Dra. Ana", "11111111111", null, "CRM-SP 1", "ana", "hash", false);
@@ -57,6 +74,19 @@ class CupomServiceTest {
 
     private Cupom cupomDe(int pontos) {
         return new Cupom(1L, fralda, BigDecimal.TEN, VALIDADE, pontos);
+    }
+
+    // O débito do PontuacaoService: tira os pontos da gestante e devolve a transação gravada, com o id do banco
+    private static TransacaoPontos debitar(InvocationOnMock chamada) {
+        Gestante gestante = chamada.getArgument(0);
+        int pontos = chamada.getArgument(1);
+        gestante.debitarPontos(pontos);
+        return Campos.definir(new TransacaoPontos(gestante, chamada.<CupomResgatado>getArgument(2), pontos),
+                "id", 60L);
+    }
+
+    private void semLog() {
+        verify(logRepository, never()).save(any());
     }
 
     private static CupomRequest dados(Long produto, String desconto) {
@@ -99,7 +129,7 @@ class CupomServiceTest {
     @Test
     void desativaEReativaCupomDaEmpresa() {
         var cupom = new Cupom(1L, fralda, BigDecimal.TEN, VALIDADE, 200);
-        when(cupomRepository.findByIdAndEmpresaId(5L, 1L)).thenReturn(Optional.of(cupom));
+        when(cupomRepository.findByIdAndEmpresaIdParaAtualizar(5L, 1L)).thenReturn(Optional.of(cupom));
 
         assertFalse(service.alterarAtivo(1L, 5L, false).ativo());
         assertTrue(service.alterarAtivo(1L, 5L, true).ativo());
@@ -110,7 +140,7 @@ class CupomServiceTest {
         var body = new Produto(1L, "Body", null, Categoria.ROUPAS, null);
         var cupom = new Cupom(1L, fralda, BigDecimal.TEN, VALIDADE, 200);
         cupom.alterarAtivo(false);
-        when(cupomRepository.findByIdAndEmpresaId(5L, 1L)).thenReturn(Optional.of(cupom));
+        when(cupomRepository.findByIdAndEmpresaIdParaAtualizar(5L, 1L)).thenReturn(Optional.of(cupom));
         when(produtoRepository.findByIdAndEmpresaId(11L, 1L)).thenReturn(Optional.of(body));
 
         var resposta = service.atualizar(1L, 5L, dados(11L, "20"));
@@ -123,7 +153,7 @@ class CupomServiceTest {
     @Test
     void naoAtualizaParaProdutoDeOutraEmpresa() {
         var cupom = new Cupom(1L, fralda, BigDecimal.TEN, VALIDADE, 200);
-        when(cupomRepository.findByIdAndEmpresaId(5L, 1L)).thenReturn(Optional.of(cupom));
+        when(cupomRepository.findByIdAndEmpresaIdParaAtualizar(5L, 1L)).thenReturn(Optional.of(cupom));
         when(produtoRepository.findByIdAndEmpresaId(99L, 1L)).thenReturn(Optional.empty());
 
         assertThrows(DadosInvalidosException.class, () -> service.atualizar(1L, 5L, dados(99L, "20")));
@@ -133,7 +163,7 @@ class CupomServiceTest {
 
     @Test
     void naoAtualizaNemMostraCupomDeOutraEmpresa() {
-        when(cupomRepository.findByIdAndEmpresaId(5L, 2L)).thenReturn(Optional.empty());
+        when(cupomRepository.findByIdAndEmpresaIdParaAtualizar(5L, 2L)).thenReturn(Optional.empty());
 
         assertThrows(NaoEncontradoException.class, () -> service.atualizar(2L, 5L, dados(10L, "20")));
         assertThrows(NaoEncontradoException.class, () -> service.buscar(2L, 5L));
@@ -141,25 +171,9 @@ class CupomServiceTest {
 
     @Test
     void naoAlteraCupomDeOutraEmpresa() {
-        when(cupomRepository.findByIdAndEmpresaId(5L, 2L)).thenReturn(Optional.empty());
+        when(cupomRepository.findByIdAndEmpresaIdParaAtualizar(5L, 2L)).thenReturn(Optional.empty());
 
         assertThrows(NaoEncontradoException.class, () -> service.alterarAtivo(2L, 5L, false));
-    }
-
-    @Test
-    void listaDisponiveisSoAtivosDentroDaValidadeComAEmpresa() {
-        var cupom = cupomDe(200);
-        when(cupomRepository.findByAtivoTrueAndDataValidadeGreaterThanEqual(eq(LocalDate.now()), any(Sort.class)))
-                .thenReturn(List.of(cupom));
-        when(empresaRepository.findAllById(List.of(1L))).thenReturn(List.of(farmacia));
-
-        var disponiveis = service.listarDisponiveis();
-
-        assertEquals(1, disponiveis.size());
-        assertEquals("Farmácia Vida", disponiveis.getFirst().empresa().nome());
-        assertEquals("Fralda RN", disponiveis.getFirst().produto());
-        assertEquals(Categoria.FRALDAS, disponiveis.getFirst().categoria());
-        assertEquals(200, disponiveis.getFirst().pontosNecessarios());
     }
 
     @Test
@@ -169,10 +183,9 @@ class CupomServiceTest {
         when(cupomRepository.findById(5L)).thenReturn(Optional.of(cupom));
         when(pontuacaoService.travarGestante(7L)).thenReturn(gestante);
         when(resgatadoRepository.save(any())).thenAnswer(i -> i.getArgument(0));
-        when(pontuacaoService.debitarPontos(eq(gestante), eq(200), any())).thenReturn(300);
-        when(empresaRepository.findById(1L)).thenReturn(Optional.of(farmacia));
+        when(pontuacaoService.debitarPontos(eq(gestante), eq(200), any())).thenAnswer(CupomServiceTest::debitar);
 
-        var resposta = service.resgatar(5L, 7L);
+        var resposta = service.resgatar(5L, 7L, null).cupom();
 
         var salvo = ArgumentCaptor.forClass(CupomResgatado.class);
         verify(resgatadoRepository).save(salvo.capture());
@@ -186,6 +199,103 @@ class CupomServiceTest {
         verify(pontuacaoService).debitarPontos(gestante, 200, salvo.getValue());
     }
 
+    // Log de auditoria do resgate novo: a gestante (quem fez e de quem é), o cupom resgatado, o débito e os pontos,
+    // na hora do resgate
+    @Test
+    void resgateGravaOLogComODebito() {
+        var gestante = gestanteComSaldo(500);
+        when(cupomRepository.findById(5L)).thenReturn(Optional.of(cupomDe(200)));
+        when(pontuacaoService.travarGestante(7L)).thenReturn(gestante);
+        when(resgatadoRepository.save(any())).thenAnswer(i -> Campos.definir(i.getArgument(0), "id", 9L));
+        when(pontuacaoService.debitarPontos(eq(gestante), eq(200), any())).thenAnswer(CupomServiceTest::debitar);
+
+        service.resgatar(5L, 7L, null);
+
+        var registro = ArgumentCaptor.forClass(LogAuditoria.class);
+        verify(logRepository).save(registro.capture());
+        var salvo = ArgumentCaptor.forClass(CupomResgatado.class);
+        verify(resgatadoRepository).save(salvo.capture());
+        var log = registro.getValue();
+        assertEquals(AcaoAuditoria.CUPOM_RESGATADO, log.getAcao());
+        assertEquals(7L, log.getUsuarioId());
+        assertEquals(7L, log.getGestanteId());
+        assertEquals(9L, log.getCupomResgatadoId());
+        assertEquals(60L, log.getTransacaoPontosId());
+        assertEquals(200, log.getPontos());
+        assertNull(log.getAgendamentoId());
+        assertEquals(salvo.getValue().getDataResgate(), log.getDataHora());
+        // Depois do débito: o log aponta para a transação já gravada
+        var ordem = inOrder(pontuacaoService, logRepository);
+        ordem.verify(pontuacaoService).debitarPontos(any(), anyInt(), any());
+        ordem.verify(logRepository).save(any());
+    }
+
+    // A falha ao gravar o log sai do serviço: a transação do resgate é desfeita (provado no banco em
+    // LogAuditoriaIntegracaoTest)
+    @Test
+    void falhaAoGravarOLogDoResgateSaiDoServico() {
+        var gestante = gestanteComSaldo(500);
+        when(cupomRepository.findById(5L)).thenReturn(Optional.of(cupomDe(200)));
+        when(pontuacaoService.travarGestante(7L)).thenReturn(gestante);
+        when(resgatadoRepository.save(any())).thenAnswer(i -> i.getArgument(0));
+        when(pontuacaoService.debitarPontos(eq(gestante), eq(200), any())).thenAnswer(CupomServiceTest::debitar);
+        var falha = new DataIntegrityViolationException("falha simulada no log");
+        when(logRepository.save(any())).thenThrow(falha);
+
+        assertSame(falha, assertThrows(DataIntegrityViolationException.class, () -> service.resgatar(5L, 7L, null)));
+    }
+
+    @Test
+    void resgateGuardaACopiaDoCupomEDaEmpresa() {
+        var cupom = Campos.definir(cupomDe(200), "id", 5L);
+        Campos.definir(fralda, "id", 10L);
+        var gestante = gestanteComSaldo(500);
+        when(cupomRepository.findById(5L)).thenReturn(Optional.of(cupom));
+        when(pontuacaoService.travarGestante(7L)).thenReturn(gestante);
+        when(resgatadoRepository.save(any())).thenAnswer(i -> i.getArgument(0));
+
+        var resposta = service.resgatar(5L, 7L, null).cupom();
+
+        var salvo = ArgumentCaptor.forClass(CupomResgatado.class);
+        verify(resgatadoRepository).save(salvo.capture());
+        var copia = salvo.getValue();
+        assertEquals(10L, copia.getProdutoId());
+        assertEquals("Fralda RN", copia.getProdutoNome());
+        assertEquals(1L, copia.getEmpresaId());
+        assertEquals("Farmácia Vida", copia.getEmpresaNome());
+        assertEquals(BigDecimal.TEN, copia.getDesconto());
+        assertEquals(VALIDADE, copia.getDataValidade());
+        assertEquals(200, copia.getPontosGastos());
+        assertEquals(TipoResgate.CUPOM, copia.getTipo());
+        assertNull(copia.getPromocao());
+        assertEquals(TipoResgate.CUPOM, resposta.tipo());
+        assertEquals("10% de desconto em Fralda RN", resposta.descricao());
+        assertEquals(VALIDADE, resposta.dataValidade());
+    }
+
+    @Test
+    void editarOCupomOuOProdutoDepoisNaoMudaOResgate() {
+        var gestante = gestanteComSaldo(500);
+        var cupom = cupomDe(200);
+        when(cupomRepository.findById(5L)).thenReturn(Optional.of(cupom));
+        when(pontuacaoService.travarGestante(7L)).thenReturn(gestante);
+        when(resgatadoRepository.save(any())).thenAnswer(i -> i.getArgument(0));
+        service.resgatar(5L, 7L, null);
+        var salvo = ArgumentCaptor.forClass(CupomResgatado.class);
+        verify(resgatadoRepository).save(salvo.capture());
+
+        cupom.atualizar(new Produto(1L, "Body", null, Categoria.ROUPAS, null), new BigDecimal("50"),
+                VALIDADE.plusDays(90), 999);
+        fralda.atualizar("Fralda P", null, Categoria.FRALDAS, null);
+
+        var resgatado = salvo.getValue();
+        assertEquals("10% de desconto em Fralda RN", resgatado.getDescricao());
+        assertEquals(VALIDADE, resgatado.getDataValidade());
+        assertEquals(200, resgatado.getPontosGastos());
+        assertEquals("Cupom: 10% de desconto em Fralda RN",
+                new TransacaoPontos(gestante, resgatado, 200).getDescricao());
+    }
+
     @Test
     void sorteiaOutroCodigoQuandoOPrimeiroJaExiste() {
         when(cupomRepository.findById(5L)).thenReturn(Optional.of(cupomDe(100)));
@@ -193,7 +303,7 @@ class CupomServiceTest {
         when(resgatadoRepository.existsByCodigo(any())).thenReturn(true, false);
         when(resgatadoRepository.save(any())).thenAnswer(i -> i.getArgument(0));
 
-        service.resgatar(5L, 7L);
+        service.resgatar(5L, 7L, null);
 
         verify(resgatadoRepository, times(2)).existsByCodigo(any());
     }
@@ -202,7 +312,7 @@ class CupomServiceTest {
     void naoResgataCupomInexistente() {
         when(cupomRepository.findById(5L)).thenReturn(Optional.empty());
 
-        var erro = assertThrows(NaoEncontradoException.class, () -> service.resgatar(5L, 7L));
+        var erro = assertThrows(NaoEncontradoException.class, () -> service.resgatar(5L, 7L, null));
         assertEquals("Cupom não encontrado", erro.getMessage());
         verifyNoInteractions(pontuacaoService, resgatadoRepository);
     }
@@ -214,8 +324,9 @@ class CupomServiceTest {
         when(cupomRepository.findById(5L)).thenReturn(Optional.of(cupom));
         when(pontuacaoService.travarGestante(7L)).thenReturn(gestanteComSaldo(500));
 
-        var erro = assertThrows(ConflitoException.class, () -> service.resgatar(5L, 7L));
+        var erro = assertThrows(ConflitoException.class, () -> service.resgatar(5L, 7L, null));
         assertEquals("Cupom indisponível", erro.getMessage());
+        assertEquals(CodigoErro.CUPOM_INDISPONIVEL, erro.getCodigo());
         verify(resgatadoRepository, never()).save(any());
     }
 
@@ -225,8 +336,10 @@ class CupomServiceTest {
         when(cupomRepository.findById(5L)).thenReturn(Optional.of(vencido));
         when(pontuacaoService.travarGestante(7L)).thenReturn(gestanteComSaldo(500));
 
-        var erro = assertThrows(ConflitoException.class, () -> service.resgatar(5L, 7L));
+        var erro = assertThrows(ConflitoException.class, () -> service.resgatar(5L, 7L, null));
         assertEquals("Cupom indisponível", erro.getMessage());
+        assertEquals(CodigoErro.CUPOM_INDISPONIVEL, erro.getCodigo());
+        semLog();
     }
 
     @Test
@@ -239,10 +352,12 @@ class CupomServiceTest {
         when(cupomRepository.findById(5L)).thenReturn(Optional.of(cupomDe(200)));
         when(pontuacaoService.travarGestante(7L)).thenReturn(gestanteComSaldo(199));
 
-        var erro = assertThrows(ConflitoException.class, () -> service.resgatar(5L, 7L));
+        var erro = assertThrows(ConflitoException.class, () -> service.resgatar(5L, 7L, null));
         assertEquals("Pontos insuficientes", erro.getMessage());
+        assertEquals(CodigoErro.PONTOS_INSUFICIENTES, erro.getCodigo());
         verify(resgatadoRepository, never()).save(any());
         verify(pontuacaoService, never()).debitarPontos(any(), anyInt(), any());
+        semLog();
     }
 
     @Test
@@ -251,9 +366,9 @@ class CupomServiceTest {
         when(cupomRepository.findById(5L)).thenReturn(Optional.of(cupomDe(200)));
         when(pontuacaoService.travarGestante(7L)).thenReturn(gestante);
         when(resgatadoRepository.save(any())).thenAnswer(i -> i.getArgument(0));
-        when(pontuacaoService.debitarPontos(eq(gestante), eq(200), any())).thenReturn(0);
+        when(pontuacaoService.debitarPontos(eq(gestante), eq(200), any())).thenAnswer(CupomServiceTest::debitar);
 
-        assertEquals(0, service.resgatar(5L, 7L).saldo());
+        assertEquals(0, service.resgatar(5L, 7L, null).cupom().saldo());
     }
 
     @Test
@@ -261,8 +376,9 @@ class CupomServiceTest {
         when(cupomRepository.findById(5L)).thenReturn(Optional.of(cupomDe(1)));
         when(pontuacaoService.travarGestante(7L)).thenReturn(gestanteComSaldo(0));
 
-        var erro = assertThrows(ConflitoException.class, () -> service.resgatar(5L, 7L));
+        var erro = assertThrows(ConflitoException.class, () -> service.resgatar(5L, 7L, null));
         assertEquals("Pontos insuficientes", erro.getMessage());
+        assertEquals(CodigoErro.PONTOS_INSUFICIENTES, erro.getCodigo());
     }
 
     @Test
@@ -273,8 +389,9 @@ class CupomServiceTest {
         when(cupomRepository.findById(5L)).thenReturn(Optional.of(cupom));
         when(pontuacaoService.travarGestante(7L)).thenReturn(gestanteComSaldo(0));
 
-        var erro = assertThrows(ConflitoException.class, () -> service.resgatar(5L, 7L));
+        var erro = assertThrows(ConflitoException.class, () -> service.resgatar(5L, 7L, null));
         assertEquals("Cupom indisponível", erro.getMessage());
+        assertEquals(CodigoErro.CUPOM_INDISPONIVEL, erro.getCodigo());
     }
 
     @Test
@@ -282,8 +399,9 @@ class CupomServiceTest {
         when(cupomRepository.findById(5L)).thenReturn(Optional.of(cupomDe(100)));
         when(pontuacaoService.travarGestante(7L)).thenThrow(new NaoEncontradoException("Gestante não encontrada"));
 
-        assertThrows(NaoEncontradoException.class, () -> service.resgatar(5L, 7L));
+        assertThrows(NaoEncontradoException.class, () -> service.resgatar(5L, 7L, null));
         verify(resgatadoRepository, never()).save(any());
+        semLog();
     }
 
     @Test
@@ -294,7 +412,7 @@ class CupomServiceTest {
         when(pontuacaoService.travarGestante(7L)).thenReturn(gestante);
         when(resgatadoRepository.save(any())).thenAnswer(i -> i.getArgument(0));
 
-        service.resgatar(5L, 7L);
+        service.resgatar(5L, 7L, null);
 
         var ordem = inOrder(pontuacaoService, resgatadoRepository);
         ordem.verify(pontuacaoService).travarGestante(7L);
@@ -310,7 +428,7 @@ class CupomServiceTest {
 
         var codigos = new java.util.HashSet<String>();
         for (int i = 0; i < 200; i++) {
-            String codigo = service.resgatar(5L, 7L).codigo();
+            String codigo = service.resgatar(5L, 7L, null).cupom().codigo();
             assertEquals(8, codigo.length());
             assertTrue(codigo.chars().noneMatch(c -> "01OIL".indexOf(c) >= 0), codigo);
             codigos.add(codigo);
@@ -318,25 +436,74 @@ class CupomServiceTest {
         assertEquals(200, codigos.size());
     }
 
+    // ---- Idempotência: o duplo toque no app ----
+
+    private static final UUID CHAVE = UUID.fromString("3f1c9a52-7d0e-4b8a-9c61-2e5f4a7b8d90");
+
     @Test
-    void listaComADataDeHojeEOsMaisBaratosPrimeiro() {
-        when(cupomRepository.findByAtivoTrueAndDataValidadeGreaterThanEqual(any(), any())).thenReturn(List.of());
+    void chaveJaUsadaDevolveOResgateFeitoSemDebitarDeNovo() {
+        var gestante = gestanteComSaldo(300);
+        var feito = Campos.definir(new CupomResgatado(cupomDe(200), farmacia, gestante, "ABCD2345", CHAVE), "id", 9L);
+        when(cupomRepository.findById(5L)).thenReturn(Optional.of(cupomDe(200)));
+        when(pontuacaoService.travarGestante(7L)).thenReturn(gestante);
+        when(resgatadoRepository.findByGestanteIdAndChaveIdempotencia(7L, CHAVE)).thenReturn(Optional.of(feito));
 
-        assertTrue(service.listarDisponiveis().isEmpty());
+        var resgate = service.resgatar(5L, 7L, CHAVE);
 
-        var ordem = ArgumentCaptor.forClass(Sort.class);
-        verify(cupomRepository).findByAtivoTrueAndDataValidadeGreaterThanEqual(eq(LocalDate.now()), ordem.capture());
-        assertEquals(Sort.Direction.ASC, ordem.getValue().getOrderFor("pontosNecessarios").getDirection());
-        assertNotNull(ordem.getValue().getOrderFor("id"));
+        assertTrue(resgate.repetido());
+        assertEquals(9L, resgate.cupom().id());
+        assertEquals("ABCD2345", resgate.cupom().codigo());
+        assertEquals(200, resgate.cupom().pontosGastos());
+        // O saldo atual, que já tem o débito do primeiro toque
+        assertEquals(300, resgate.cupom().saldo());
+        verify(resgatadoRepository, never()).save(any());
+        verify(pontuacaoService, never()).debitarPontos(any(), anyInt(), any());
+        // O toque repetido não é um resgate novo: o log já tem o do primeiro
+        semLog();
     }
 
     @Test
-    void listaBuscaCadaEmpresaUmaVezSo() {
-        when(cupomRepository.findByAtivoTrueAndDataValidadeGreaterThanEqual(any(), any()))
-                .thenReturn(List.of(cupomDe(10), cupomDe(20), cupomDe(30)));
-        when(empresaRepository.findAllById(List.of(1L))).thenReturn(List.of(farmacia));
+    void chaveJaUsadaDevolveOResgateMesmoSemSaldoParaOutro() {
+        // O primeiro toque gastou tudo: o segundo não é um resgate novo, então não esbarra em "Pontos insuficientes"
+        var gestante = gestanteComSaldo(0);
+        var feito = Campos.definir(new CupomResgatado(cupomDe(200), farmacia, gestante, "ABCD2345", CHAVE), "id", 9L);
+        when(cupomRepository.findById(5L)).thenReturn(Optional.of(cupomDe(200)));
+        when(pontuacaoService.travarGestante(7L)).thenReturn(gestante);
+        when(resgatadoRepository.findByGestanteIdAndChaveIdempotencia(7L, CHAVE)).thenReturn(Optional.of(feito));
 
-        assertEquals(3, service.listarDisponiveis().size());
-        verify(empresaRepository).findAllById(List.of(1L));
+        assertEquals(0, service.resgatar(5L, 7L, CHAVE).cupom().saldo());
+    }
+
+    @Test
+    void chaveNovaResgataEGuardaAChave() {
+        var gestante = gestanteComSaldo(500);
+        when(cupomRepository.findById(5L)).thenReturn(Optional.of(cupomDe(200)));
+        when(pontuacaoService.travarGestante(7L)).thenReturn(gestante);
+        when(resgatadoRepository.findByGestanteIdAndChaveIdempotencia(7L, CHAVE)).thenReturn(Optional.empty());
+        when(resgatadoRepository.save(any())).thenAnswer(i -> i.getArgument(0));
+        when(pontuacaoService.debitarPontos(eq(gestante), eq(200), any())).thenAnswer(CupomServiceTest::debitar);
+
+        var resgate = service.resgatar(5L, 7L, CHAVE);
+
+        assertFalse(resgate.repetido());
+        assertEquals(300, resgate.cupom().saldo());
+        var salvo = ArgumentCaptor.forClass(CupomResgatado.class);
+        verify(resgatadoRepository).save(salvo.capture());
+        assertEquals(CHAVE, salvo.getValue().getChaveIdempotencia());
+        // A busca pela chave só vale com a gestante travada: o segundo toque espera o primeiro gravar
+        var ordem = inOrder(pontuacaoService, resgatadoRepository);
+        ordem.verify(pontuacaoService).travarGestante(7L);
+        ordem.verify(resgatadoRepository).findByGestanteIdAndChaveIdempotencia(7L, CHAVE);
+        ordem.verify(resgatadoRepository).save(any());
+    }
+
+    @Test
+    void semChaveNaoProcuraResgateAnterior() {
+        when(cupomRepository.findById(5L)).thenReturn(Optional.of(cupomDe(100)));
+        when(pontuacaoService.travarGestante(7L)).thenReturn(gestanteComSaldo(500));
+        when(resgatadoRepository.save(any())).thenAnswer(i -> i.getArgument(0));
+
+        assertFalse(service.resgatar(5L, 7L, null).repetido());
+        verify(resgatadoRepository, never()).findByGestanteIdAndChaveIdempotencia(any(), any());
     }
 }

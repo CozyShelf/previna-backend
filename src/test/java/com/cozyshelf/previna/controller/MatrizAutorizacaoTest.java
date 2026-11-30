@@ -7,9 +7,14 @@ import com.cozyshelf.previna.application.service.CupomService;
 import com.cozyshelf.previna.application.service.EmpresaService;
 import com.cozyshelf.previna.application.service.GestanteService;
 import com.cozyshelf.previna.application.service.MedicoService;
+import com.cozyshelf.previna.application.service.OfertaService;
+import com.cozyshelf.previna.application.service.PainelAdminService;
+import com.cozyshelf.previna.application.service.PainelEmpresaService;
+import com.cozyshelf.previna.application.service.PainelMedicoService;
 import com.cozyshelf.previna.application.service.PontuacaoService;
 import com.cozyshelf.previna.application.service.ProdutoService;
 import com.cozyshelf.previna.application.service.PromocaoService;
+import com.cozyshelf.previna.application.service.ResgateService;
 import com.cozyshelf.previna.application.service.TipoAtendimentoService;
 import com.cozyshelf.previna.domain.Campos;
 import com.cozyshelf.previna.domain.model.EmpresaParceira;
@@ -21,6 +26,7 @@ import com.cozyshelf.previna.domain.model.Usuario;
 import com.cozyshelf.previna.infrastructure.config.SecurityConfig;
 import com.cozyshelf.previna.infrastructure.security.JwtService;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
@@ -54,6 +60,8 @@ import java.util.stream.Stream;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 import static com.cozyshelf.previna.controller.MatrizAutorizacaoTest.Papel.*;
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mockingDetails;
 import static org.mockito.Mockito.reset;
 import static org.mockito.Mockito.verifyNoInteractions;
@@ -113,6 +121,7 @@ class MatrizAutorizacaoTest {
             Rota.putMultipart("/conteudos/{id}", CONTEUDO_VALIDO, EnumSet.of(ADMIN)),
             Rota.put("/conteudos/{id}/publicado", json("{\"publicado\":true}"), EnumSet.of(ADMIN)),
             Rota.delete("/conteudos/{id}", EnumSet.of(ADMIN)),
+            Rota.get("/painel/admin", EnumSet.of(ADMIN)),
 
             // Administrador e gestante: o admin vê também os rascunhos, a gestante só os publicados
             Rota.get("/conteudos", EnumSet.of(ADMIN, GESTANTE)),
@@ -138,6 +147,7 @@ class MatrizAutorizacaoTest {
             Rota.get("/tipos-atendimento/{id}", EnumSet.of(MEDICO)),
             Rota.put("/tipos-atendimento/{id}", json(TIPO_VALIDO), EnumSet.of(MEDICO)),
             Rota.delete("/tipos-atendimento/{id}", EnumSet.of(MEDICO)),
+            Rota.get("/painel/medico", EnumSet.of(MEDICO)),
 
             // Gestante
             Rota.get("/gestantes/agendamentos", EnumSet.of(GESTANTE)),
@@ -147,8 +157,13 @@ class MatrizAutorizacaoTest {
             Rota.put("/gestantes/tutorial-concluido", EnumSet.of(GESTANTE)),
             Rota.get("/gestantes/pontuacao", EnumSet.of(GESTANTE)),
             Rota.get("/gestantes/extrato", EnumSet.of(GESTANTE)),
-            Rota.get("/cupons/disponiveis", EnumSet.of(GESTANTE)),
             Rota.post("/cupons/{id}/resgatar", EnumSet.of(GESTANTE)),
+            Rota.get("/ofertas", EnumSet.of(GESTANTE)),
+            Rota.get("/ofertas/empresas/{empresaId}/produtos", EnumSet.of(GESTANTE)),
+            Rota.get("/ofertas/produtos/{id}", EnumSet.of(GESTANTE)),
+            Rota.post("/promocoes/{id}/resgatar", EnumSet.of(GESTANTE)),
+            Rota.get("/gestantes/cupons", EnumSet.of(GESTANTE)),
+            Rota.get("/gestantes/cupons/{id}", EnumSet.of(GESTANTE)),
 
             // Empresa parceira
             Rota.get("/empresas/perfil", EnumSet.of(EMPRESA_PARCEIRA)),
@@ -167,6 +182,7 @@ class MatrizAutorizacaoTest {
             Rota.put("/empresas/promocoes/{id}", json("""
                     {"titulo":"Semana do bebê","desconto":10,"dataInicio":"%s","dataFim":"%s","categoria":"FRALDAS"}"""
                     .formatted(LocalDate.now(), LocalDate.now().plusDays(7))), EnumSet.of(EMPRESA_PARCEIRA)),
+            Rota.put("/empresas/promocoes/{id}/ativo", json("{\"ativo\":false}"), EnumSet.of(EMPRESA_PARCEIRA)),
             Rota.get("/empresas/cupons", EnumSet.of(EMPRESA_PARCEIRA)),
             Rota.post("/empresas/cupons", json("""
                     {"produto":1,"desconto":10,"dataValidade":"%s","pontosNecessarios":100}"""
@@ -176,6 +192,8 @@ class MatrizAutorizacaoTest {
                     {"produto":1,"desconto":10,"dataValidade":"%s","pontosNecessarios":100}"""
                     .formatted(LocalDate.now().plusDays(30))), EnumSet.of(EMPRESA_PARCEIRA)),
             Rota.put("/empresas/cupons/{id}/ativo", json("{\"ativo\":false}"), EnumSet.of(EMPRESA_PARCEIRA)),
+            Rota.post("/empresas/cupons/validar", json("{\"codigo\":\"AB12CD34\"}"), EnumSet.of(EMPRESA_PARCEIRA)),
+            Rota.get("/painel/empresa", EnumSet.of(EMPRESA_PARCEIRA)),
 
             // Primeiro acesso: só com o token temporário do mesmo tipo de conta (a gestante não conclui o da empresa)
             Rota.putMultipart("/gestantes/primeiro-acesso", Map.of("novoLogin", "maria.silva",
@@ -210,17 +228,37 @@ class MatrizAutorizacaoTest {
     @MockitoBean
     private MedicoService medicoService;
     @MockitoBean
+    private OfertaService ofertaService;
+    @MockitoBean
+    private PainelAdminService painelAdminService;
+    @MockitoBean
+    private PainelEmpresaService painelEmpresaService;
+    @MockitoBean
+    private PainelMedicoService painelMedicoService;
+    @MockitoBean
     private PontuacaoService pontuacaoService;
     @MockitoBean
     private ProdutoService produtoService;
     @MockitoBean
     private PromocaoService promocaoService;
     @MockitoBean
+    private ResgateService resgateService;
+    @MockitoBean
     private TipoAtendimentoService tipoAtendimentoService;
 
     private Object[] servicos() {
         return new Object[]{agendamentoService, authService, conteudoService, cupomService, empresaService, gestanteService,
-                medicoService, pontuacaoService, produtoService, promocaoService, tipoAtendimentoService};
+                medicoService, ofertaService, painelAdminService, painelEmpresaService, painelMedicoService,
+                pontuacaoService, produtoService, promocaoService, resgateService,
+                tipoAtendimentoService};
+    }
+
+    // O resgate escolhe o status (201 ou 200) pelo resultado do serviço; sem ele, o controller estouraria
+    // depois de passar pela porta. doReturn não conta como chamada ao serviço
+    @BeforeEach
+    void resultadoDoResgate() {
+        doReturn(new CupomService.Resgate(null, false)).when(cupomService).resgatar(any(), any(), any());
+        doReturn(new CupomService.Resgate(null, false)).when(promocaoService).resgatar(any(), any(), any());
     }
 
     @AfterEach
@@ -296,6 +334,15 @@ class MatrizAutorizacaoTest {
         Set<String> naMatriz = ROTAS.stream().map(Rota::toString).collect(Collectors.toCollection(TreeSet::new));
 
         assertEquals(mapeadas, naMatriz);
+    }
+
+    // GET /cupons/disponiveis foi substituída pelo catálogo GET /ofertas (D4). Com todos os controllers no ar e a
+    // gestante (quem a usava) autenticada, a rota não cai em nenhum outro mapeamento: 404, sem chegar a serviço
+    @Test
+    void cuponsDisponiveisNaoExisteMais() throws Exception {
+        mvc.perform(request(HttpMethod.GET, "/cupons/disponiveis").header("Authorization", token(GESTANTE)))
+                .andExpect(status().isNotFound());
+        verifyNoInteractions(servicos());
     }
 
     private String token(Papel papel) {
@@ -383,7 +430,7 @@ class MatrizAutorizacaoTest {
         }
 
         MockHttpServletRequestBuilder requisicao(String token) {
-            String uri = caminho.replace("{id}", "1");
+            String uri = caminho.replaceAll("\\{[^}]+}", "1");
             MockHttpServletRequestBuilder req;
             if (corpo.multipart() != null) {
                 MockMultipartHttpServletRequestBuilder multipart = multipart(metodo, uri);

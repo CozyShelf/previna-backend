@@ -3,15 +3,9 @@
 title PREVINA - Modelo lógico do banco de dados
 hide circle
 hide stereotype
-skinparam class {
-  BackgroundColor<<previsto>> #EEEEEE
-  BorderColor<<previsto>> #888888
-  FontColor<<previsto>> #555555
-}
 
 legend top right
-  Fundo branco: tabela criada nas migrações (V1 a V12).
-  Fundo cinza: tabela prevista, ainda sem migração.
+  Tabelas criadas nas migrações (V1 a V24).
   • campo obrigatório (NOT NULL)
 endlegend
 
@@ -114,6 +108,7 @@ entity promocao {
   * data_inicio : date
   * data_fim : date
   * categoria : FRALDAS | ROUPAS | REMEDIOS
+  * ativo : boolean
 }
 
 entity cupom {
@@ -166,12 +161,27 @@ entity transacao_pontos {
 entity cupom_resgatado {
   * id : bigint <<PK>>
   --
-  * cupom_id : bigint <<FK>>
+  * tipo : CUPOM | PROMOCAO
+  cupom_id : bigint <<FK>> (só CUPOM)
+  promocao_id : bigint <<FK>> (só PROMOCAO)
   * gestante_id : bigint <<FK>>
   * codigo : varchar <<UK>>
   * status : ATIVO | UTILIZADO | EXPIRADO
   * data_resgate : timestamp
   data_uso : timestamp
+  chave_idempotencia : uuid
+  .. cópia do cupom no resgate (só CUPOM) ..
+  produto_id : bigint <<FK>>
+  produto_nome : varchar
+  pontos_gastos : int
+  .. cópia da promoção no resgate (só PROMOCAO) ..
+  titulo : varchar
+  categoria : FRALDAS | ROUPAS | REMEDIOS
+  .. cópia dos dois ..
+  * empresa_id : bigint <<FK>>
+  * empresa_nome : varchar
+  * desconto : decimal
+  * data_validade : date (na promoção, a data_fim)
 }
 
 entity conteudo_informativo {
@@ -196,15 +206,19 @@ entity imagem_conteudo {
   * tipo : varchar
 }
 
-entity log_auditoria <<previsto>> {
+entity log_auditoria {
   * id : bigint <<PK>>
   --
-  * usuario_id : bigint <<FK>>
-  agendamento_id : bigint <<FK>>
-  transacao_id : bigint <<FK>>
-  * evento : varchar
-  detalhes : text
   * data_hora : timestamp
+  * acao : AGENDAMENTO_CRIADO | AGENDAMENTO_REALIZADO
+    | AGENDAMENTO_NAO_COMPARECEU | CUPOM_RESGATADO
+    | PROMOCAO_RESGATADA | RESGATE_VALIDADO
+  * usuario_id : bigint <<FK>> (quem fez)
+  * gestante_id : bigint <<FK>>
+  agendamento_id : bigint <<FK>>
+  transacao_pontos_id : bigint <<FK>>
+  cupom_resgatado_id : bigint <<FK>>
+  pontos : int (cópia)
 }
 
 usuario ||--o| medico
@@ -212,7 +226,7 @@ usuario ||--o| gestante
 usuario ||--o| empresa_parceira
 usuario ||--o{ conteudo_informativo
 conteudo_informativo ||--o| imagem_conteudo
-usuario ||--o{ log_auditoria
+usuario ||--o{ log_auditoria : usuario_id
 
 medico ||--o{ gestante
 gestante ||--o| foto_gestante
@@ -225,7 +239,10 @@ empresa_parceira ||--o{ cupom
 produto ||--o| imagem_produto
 produto ||--o{ cupom
 
-cupom ||--o{ cupom_resgatado
+cupom |o--o{ cupom_resgatado
+promocao |o--o{ cupom_resgatado
+produto ||--o{ cupom_resgatado
+empresa_parceira ||--o{ cupom_resgatado
 gestante ||--o{ cupom_resgatado
 
 gestante ||--o{ agendamento
@@ -237,8 +254,10 @@ medico |o--o{ tipo_atendimento : criado_por
 gestante ||--o{ transacao_pontos
 agendamento |o--o| transacao_pontos
 cupom_resgatado |o--o| transacao_pontos : cupom_resgatado_id
+gestante ||--o{ log_auditoria
 agendamento |o--o{ log_auditoria
 transacao_pontos |o--o{ log_auditoria
+cupom_resgatado |o--o{ log_auditoria
 
 note bottom of tipo_atendimento
   Sem criado_por: tipo padrão, disponível para todos os médicos.
@@ -249,11 +268,31 @@ note bottom of agendamento
   Pendente (AGENDADO) passa a REALIZADO ou NAO_COMPARECEU,
   só pelo médico. transacao_pontos.agendamento_id é UNIQUE:
   a confirmação credita os pontos uma vez só.
+  Um AGENDADO só por (gestante_id, tipo_atendimento_id, data_prevista):
+  índice único parcial agendamento_pendente_unico (V21).
 end note
 
 note bottom of promocao
   Sem ligação direta com produto: a promoção vale
   para todos os produtos da empresa com a mesma categoria.
+  Resgatável sem pontos, uma vez por gestante; desativada sai do catálogo.
+  Uma ATIVA só por (empresa_id, categoria) em cada período:
+  exclusão promocao_sem_sobreposicao (V23).
+end note
+
+note bottom of cupom_resgatado
+  Cupom e promoção resgatados na mesma tabela (V22).
+  CHECK cupom_resgatado_tipo_coerente: cada tipo preenche a sua cópia.
+  Promoção uma vez por gestante: índice único
+  cupom_resgatado_promocao_uma_vez (gestante_id, promocao_id);
+  no cupom promocao_id é nulo e não colide (N resgates).
+  UNIQUE (gestante_id, chave_idempotencia) (V20).
+end note
+
+note bottom of log_auditoria
+  Log de auditoria (RF18, V24): uma linha por operação, gravada
+  na mesma transação dela. Só INSERT: o gatilho
+  log_auditoria_somente_insercao barra UPDATE e DELETE.
 end note
 
 @enduml
